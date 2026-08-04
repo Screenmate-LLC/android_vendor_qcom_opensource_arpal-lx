@@ -993,6 +993,7 @@ int32_t StreamPCM::write(struct pal_buffer* buf)
     int32_t status = 0;
     int32_t size = 0;
     bool isA2dp = false;
+    bool isScoOut = false;
     bool isSpkr = false;
     bool isA2dpSuspended = false;
     uint32_t frameSize = 0;
@@ -1008,6 +1009,8 @@ int32_t StreamPCM::write(struct pal_buffer* buf)
         if (mDevices[i]->getSndDeviceId() == PAL_DEVICE_OUT_BLUETOOTH_A2DP ||
             mDevices[i]->getSndDeviceId() == PAL_DEVICE_OUT_BLUETOOTH_BLE)
             isA2dp = true;
+        if (mDevices[i]->getSndDeviceId() == PAL_DEVICE_OUT_BLUETOOTH_SCO)
+            isScoOut = true;
         if (mDevices[i]->getSndDeviceId() == PAL_DEVICE_OUT_SPEAKER)
             isSpkr = true;
     }
@@ -1028,6 +1031,32 @@ int32_t StreamPCM::write(struct pal_buffer* buf)
             status = -EIO;
             goto exit;
         }
+    }
+
+    /* When the SCO link goes down while a stream is still routed to the SCO device,
+     * the session write blocks on backpressure until the link resumes, stalling the
+     * audioflinger thread and its patch/parameter handling. Drop the data with
+     * real-time pacing instead, like the SSR path below.
+     */
+    if (isScoOut && !isSpkr &&
+            !rm->isDeviceReady(PAL_DEVICE_OUT_BLUETOOTH_SCO)) {
+        byteWidth = mStreamAttr->out_media_config.bit_width / 8;
+        sampleRate = mStreamAttr->out_media_config.sample_rate;
+        channelCount = mStreamAttr->out_media_config.ch_info.channels;
+
+        frameSize = byteWidth * channelCount;
+        if ((frameSize == 0) || (sampleRate == 0)) {
+            PAL_ERR(LOG_TAG, "frameSize=%d, sampleRate=%d", frameSize, sampleRate);
+            mStreamMutex.unlock();
+            status = -EINVAL;
+            goto exit;
+        }
+        size = buf->size;
+        usleep((uint64_t)size * 1000000 / frameSize / sampleRate);
+        PAL_DBG(LOG_TAG, "dropped buffer size - %d, SCO device not ready", size);
+        mStreamMutex.unlock();
+        PAL_VERBOSE(LOG_TAG, "Exit size: %d", size);
+        return size;
     }
 
     // If cached state is not STREAM_IDLE, we are still processing SSR up.
