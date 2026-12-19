@@ -52,6 +52,7 @@
 #define BT_IPC_SINK_LIB                   "libbthost_if_sink.so"
 #define MIXER_SET_FEEDBACK_CHANNEL        "BT set feedback channel"
 #define BT_SLIMBUS_CLK_STR                "BT SLIMBUS CLK SRC"
+#define A2DP_LATENCY_QUERY_INTERVAL       std::chrono::milliseconds(500)
 
 Bluetooth::Bluetooth(struct pal_device *device, std::shared_ptr<ResourceManager> Rm)
     : Device(device, Rm),
@@ -1694,10 +1695,30 @@ int BtA2dp::stop()
     return status;
 }
 
+/* Caller holds mDeviceMutex: the codec plugin is unloaded on stop */
+void BtA2dp::updateEncoderLatency_l()
+{
+    uint32_t slatency = 0;
+    uint32_t latency = 0;
+
+    if (audio_sink_get_a2dp_latency_api && (a2dpState != A2DP_STATE_DISCONNECTED)) {
+        slatency = audio_sink_get_a2dp_latency_api(get_session_type());
+    } else if (audio_sink_get_a2dp_latency && (a2dpState != A2DP_STATE_DISCONNECTED)) {
+        slatency = audio_sink_get_a2dp_latency();
+    }
+    if (pluginCodec)
+        latency = pluginCodec->plugin_get_codec_latency(pluginCodec, slatency);
+
+    if (latency != param_bt_a2dp.latency)
+        PAL_INFO(LOG_TAG, "a2dp latency %u -> %u ms, sink latency %u ms",
+                 param_bt_a2dp.latency, latency, slatency);
+    param_bt_a2dp.latency = latency;
+    nextLatencyQueryTime = std::chrono::steady_clock::now() + A2DP_LATENCY_QUERY_INTERVAL;
+}
+
 int BtA2dp::startPlayback()
 {
     int ret = 0;
-    uint32_t slatency = 0;
     uint8_t multi_cast = 0, num_dev = 1;
 
     PAL_DBG(LOG_TAG, "a2dp_start_playback start");
@@ -1774,18 +1795,7 @@ int BtA2dp::startPlayback()
             }
         }
 
-        /* Query and cache the a2dp latency */
-        if (audio_sink_get_a2dp_latency_api && (a2dpState != A2DP_STATE_DISCONNECTED)) {
-            slatency = audio_sink_get_a2dp_latency_api(get_session_type());
-        } else if (audio_sink_get_a2dp_latency && (a2dpState != A2DP_STATE_DISCONNECTED)) {
-            slatency = audio_sink_get_a2dp_latency();
-        }
-        if (pluginCodec) {
-            param_bt_a2dp.latency =
-                pluginCodec->plugin_get_codec_latency(pluginCodec, slatency);
-        } else {
-            param_bt_a2dp.latency = 0;
-        }
+        updateEncoderLatency_l();
 
         a2dpState = A2DP_STATE_STARTED;
     } else {
@@ -2256,9 +2266,20 @@ int32_t BtA2dp::getDeviceParameter(uint32_t param_id, void **param)
     case PAL_PARAM_ID_BT_A2DP_SUSPENDED:
     case PAL_PARAM_ID_BT_A2DP_CAPTURE_SUSPENDED:
     case PAL_PARAM_ID_BT_A2DP_DECODER_LATENCY:
-    case PAL_PARAM_ID_BT_A2DP_ENCODER_LATENCY:
         *param = &param_bt_a2dp;
         break;
+    case PAL_PARAM_ID_BT_A2DP_ENCODER_LATENCY:
+    {
+        /* Sink delay reports change during playback. Called under the RM lock, so never wait for
+         * start/stop here: keep the cached value until the device lock is free. */
+        std::unique_lock<std::mutex> lock(mDeviceMutex, std::try_to_lock);
+
+        if (lock.owns_lock() && (a2dpRole == SOURCE) && (a2dpState == A2DP_STATE_STARTED) &&
+            (std::chrono::steady_clock::now() >= nextLatencyQueryTime))
+            updateEncoderLatency_l();
+        *param = &param_bt_a2dp;
+        break;
+    }
     case PAL_PARAM_ID_BT_A2DP_FORCE_SWITCH:
     {
         if (param_bt_a2dp.reconfig ||

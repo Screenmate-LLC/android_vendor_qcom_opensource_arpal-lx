@@ -39,6 +39,7 @@
 #include <bt_intf.h>
 #include <bt_ble.h>
 #include <vector>
+#include <chrono>
 #include <mutex>
 #include <system/audio.h>
 
@@ -218,7 +219,9 @@ private:
     uint8_t         a2dpRole;  // source or sink
     enum A2DP_STATE a2dpState;
     bool            isA2dpOffloadSupported;
+    std::chrono::steady_clock::time_point nextLatencyQueryTime;
 
+    void updateEncoderLatency_l();
     int startPlayback();
     int stopPlayback();
     int startCapture();
